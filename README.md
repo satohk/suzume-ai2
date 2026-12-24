@@ -11,7 +11,7 @@ uv sync --extra cpu    # ローカル (GPU なし): CPU 版 PyTorch
 uv sync --extra cuda   # Google Colab など (GPU あり): CUDA 12.6 版 PyTorch
 ```
 
-`--device` の既定は `auto` で、GPU があれば自動で使う。
+`--device` の既定は `auto` で、GPU があれば自動で使う。SAM3 は重いので GPU での実行が前提 (CPU では 1 フレーム 1 分前後かかる)。
 
 ### Google Colab で動かす
 
@@ -21,18 +21,26 @@ uv sync --extra cuda   # Google Colab など (GPU あり): CUDA 12.6 版 PyTorch
 curl -LsSf https://astral.sh/uv/install.sh | sh && source $HOME/.local/bin/env   # uv が無い場合
 git clone https://github.com/satohk/suzume-ai2.git && cd suzume-ai2
 uv sync --extra cuda
+export HF_TOKEN=hf_xxx   # SAM3 の重みを自動ダウンロードする場合
 uv run suzume-ai extract --input /content/drive/MyDrive/suzume2026 --output /content/drive/MyDrive/suzume-ai/extract --resume
 ```
 
 Drive は事前にノートブックのセルで `from google.colab import drive; drive.mount('/content/drive')` を実行してマウントしておく。
 `--resume` を付けると、出力先の `.extract_done.txt` に記録された処理済みの動画を飛ばすので、切断後も同じコマンドで続きから再開できる。
 
-初回実行時に YOLO (`models/yolo11m.pt`) と MobileSAM (`models/mobile_sam.pt`) の重みが自動でダウンロードされる。
+### SAM3 の重みファイル
+
+SAM3 の重み (`sam3.pt`, 約 3.4GB) は利用申請が必要。
+
+1. https://huggingface.co/facebook/sam3 で利用規約に同意してアクセス申請し、承認を受ける
+2. 次のどちらかで用意する
+   - 環境変数 `HF_TOKEN` にアクセストークンを設定しておくと、`models/sam3.pt` が無いとき初回実行時に自動でダウンロードされる
+   - 手動でダウンロードして `models/sam3.pt` に置く (別の場所なら `--model` で指定。例: Drive 上に置いて毎回のダウンロードを省く)
 
 ## extract: すずめの抽出
 
-1. YOLO (COCO の bird クラス) ですずめを検出し、ByteTrack で個体を追跡して ID を付ける
-2. 画像を保存するフレームでは、検出枠をプロンプトに軽量 SAM (既定: MobileSAM) でピクセル単位にセグメンテーションする
+1. SAM3 にテキストプロンプト (既定 `sparrow`) を与え、動画内のすずめをピクセル単位でセグメンテーションする
+2. SAM3 の動画トラッカーで個体を追跡し、ID を付ける
 3. 個体ごとに切り出し、すずめ以外の画素を背景色 (既定: 緑 `0,255,0`) で塗りつぶして JPEG で保存する
 
 ```bash
@@ -53,25 +61,20 @@ uv run suzume-ai extract --input input --output output/extract --recursive
 | `--input` | (必須) | 入力動画ファイル or ディレクトリ |
 | `--output` | (必須) | 出力ディレクトリ |
 | `--recursive` | off | 入力ディレクトリ以下を再帰的に探索 |
-| `--model` | `models/yolo11m.pt` | 検出用 YOLO モデル |
-| `--sam-model` | `models/mobile_sam.pt` | セグメンテーション用 SAM。`models/sam2.1_t.pt` も可 (約 2 倍遅い) |
-| `--conf` | 0.1 | 検出しきい値。低スコア検出の扱いはトラッカー側で判定 |
-| `--imgsz` | 640 | YOLO 推論時の画像サイズ |
-| `--tracker` | `bytetrack.yaml` | トラッカー設定 (`botsort.yaml` も可) |
+| `--model` | `models/sam3.pt` | SAM3 の重みファイル |
+| `--prompt` | `sparrow` | SAM3 に与えるテキストプロンプト (`bird` なども可) |
+| `--conf` | 0.25 | 信頼度しきい値 |
+| `--imgsz` | 1008 | 推論時の画像サイズ (14 の倍数)。小さくすると高速 |
 | `--frame-step` | 1 | N フレームごとに処理 (処理時間が 1/N) |
-| `--save-every` | 1 | N フレームごとに画像を保存。SAM はこのフレームだけ実行 (トラッキングは継続) |
+| `--save-every` | 1 | N フレームごとに画像を保存 (トラッキングは継続) |
 | `--padding` | 0.1 | 切り出し枠を広げる割合 |
 | `--min-size` | 32 | これより小さい (px) 検出は保存しない |
 | `--background` | `0,255,0` | 背景の塗りつぶし色 (R,G,B) |
 | `--device` | `auto` | 推論デバイス (`auto` / `cpu` / `cuda:0`) |
+| `--fp32` | off | GPU でも FP16 を使わず FP32 で推論 (FP16 で不具合が出たとき用) |
 | `--resume` | off | 処理済みの動画をスキップ |
 
-### 処理時間の目安 (Ryzen 5 3500U, GPU なし, 4K/10fps/600 フレームの動画)
+### 処理時間の目安
 
-| 設定 | 1 本あたり | 全 348 本 |
-|---|---|---|
-| 既定 (全フレーム保存) | 約 30 分 | 約 7 日 |
-| `--save-every 10` (1 秒に 1 枚) | 約 7.5 分 | 約 2 日 |
-
-時間の大半は SAM によるセグメンテーション (1 フレーム約 2〜3 秒)。
-SAM3 も試したが、この CPU では 1 フレーム 40〜100 秒かかるため採用していない。
+- CPU (Ryzen 5 3500U, `--imgsz 644`): 1 フレーム約 40〜110 秒。実用的ではない
+- GPU: 未計測
