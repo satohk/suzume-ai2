@@ -10,11 +10,16 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
     "lap>=0.5.12",
     "opencv-python>=4.10",
-    "torch>=2.5",
-    "torchvision>=0.20",
     "tqdm>=4.66",
     "ultralytics>=8.3",
 ]
+
+# PyTorch は実行環境に合わせて extra で選ぶ
+#   ローカル (GPU なし):    uv sync --extra cpu
+#   Google Colab (GPU):    uv sync --extra cuda
+[project.optional-dependencies]
+cpu = ["torch>=2.5", "torchvision>=0.20"]
+cuda = ["torch>=2.5", "torchvision>=0.20"]
 
 [project.scripts]
 suzume-ai = "suzume_ai.cli:main"
@@ -23,12 +28,26 @@ suzume-ai = "suzume_ai.cli:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
-# GPU が無い環境なので CPU 版 PyTorch を使う
+[tool.uv]
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
+
 [tool.uv.sources]
-torch = { index = "pytorch-cpu" }
-torchvision = { index = "pytorch-cpu" }
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu126", extra = "cuda" },
+]
+torchvision = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu126", extra = "cuda" },
+]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+# CUDA 12.6 版: Colab の T4 / L4 / A100 と、やや古い GPU ドライバでも動く
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
 explicit = true

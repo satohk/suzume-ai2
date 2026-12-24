@@ -6,7 +6,7 @@ import argparse
 import logging
 from pathlib import Path
 
-from .extract import ExtractConfig, run_extract
+from .extract import DONE_FILE, ExtractConfig, run_extract
 
 
 def _rgb(value: str) -> tuple[int, int, int]:
@@ -42,7 +42,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help=f"この画素数より小さい検出は保存しない (既定: {d.min_size})")
     p.add_argument("--background", type=_rgb, default=d.background,
                    help="背景 (すずめ以外) の塗りつぶし色 R,G,B (既定: 0,255,0)")
-    p.add_argument("--device", default=d.device, help=f"推論デバイス (既定: {d.device})")
+    p.add_argument("--device", default=d.device,
+                   help="推論デバイス。auto は GPU があれば使う (例: auto, cpu, cuda:0。既定: auto)")
+    p.add_argument("--resume", action="store_true",
+                   help=f"出力先の {DONE_FILE} に記録された処理済み動画をスキップする")
     return parser
 
 
@@ -63,5 +66,6 @@ def main(argv: list[str] | None = None) -> None:
             min_size=args.min_size,
             background=args.background,
             device=args.device,
+            resume=args.resume,
         )
         run_extract(args.input, args.output, args.recursive, cfg)

@@ -36,7 +36,19 @@ class ExtractConfig:
     min_size: int = 32
     background: tuple[int, int, int] = (0, 255, 0)  # RGB
     jpeg_quality: int = 95
-    device: str = "cpu"
+    device: str = "auto"
+    resume: bool = False
+
+DONE_FILE = ".extract_done.txt"
+
+
+def resolve_device(device: str) -> str:
+    """"auto" のときは GPU (CUDA) があれば使い、無ければ CPU にする。"""
+    if device != "auto":
+        return device
+    import torch
+
+    return "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
 def find_videos(input_path: Path, recursive: bool) -> list[Path]:
@@ -126,6 +138,7 @@ def extract_video(model, sam, video: Path, out_dir: Path, cfg: ExtractConfig) ->
                 conf=cfg.conf,
                 imgsz=cfg.imgsz,
                 device=cfg.device,
+                half=cfg.device != "cpu",
                 verbose=False,
             )
             first = False
@@ -173,16 +186,28 @@ def run_extract(input_path: Path, output: Path, recursive: bool, cfg: ExtractCon
     if not videos:
         logger.warning("動画ファイルが見つかりません: %s", input_path)
         return
-    logger.info("%d 本の動画を処理します", len(videos))
+    cfg.device = resolve_device(cfg.device)
+    logger.info("%d 本の動画を処理します (device=%s)", len(videos), cfg.device)
+
+    base = input_path if input_path.is_dir() else input_path.parent
+    output.mkdir(parents=True, exist_ok=True)
+    # 処理済み動画の一覧。Colab の切断などで中断しても --resume で続きから再開できる
+    done_path = output / DONE_FILE
+    done = set(done_path.read_text().splitlines()) if done_path.exists() else set()
 
     model = YOLO(cfg.model)
     sam = SAM(cfg.sam_model)
-    base = input_path if input_path.is_dir() else input_path.parent
 
     for i, video in enumerate(videos, 1):
+        rel = video.relative_to(base).as_posix()
+        if cfg.resume and rel in done:
+            logger.info("[%d/%d] %s: 処理済みのためスキップ", i, len(videos), video.name)
+            continue
         # 再帰探索時のファイル名衝突を避けるため、入力のサブディレクトリ構成を出力側に再現する
         out_dir = output / video.parent.relative_to(base)
         saved, n_ids = extract_video(model, sam, video, out_dir, cfg)
+        with done_path.open("a") as f:
+            f.write(rel + "\n")
         if n_ids:
             logger.info("[%d/%d] %s: 個体 %d, 画像 %d 枚", i, len(videos), video.name, n_ids, saved)
         else:

@@ -4,11 +4,29 @@
 
 ## セットアップ
 
+PyTorch は実行環境に合わせて extra で選ぶ。
+
 ```bash
-uv sync
+uv sync --extra cpu    # ローカル (GPU なし): CPU 版 PyTorch
+uv sync --extra cuda   # Google Colab など (GPU あり): CUDA 12.6 版 PyTorch
 ```
 
-GPU の無い環境を想定して CPU 版 PyTorch を使う設定にしている (`pyproject.toml` の `[tool.uv.sources]`)。
+`--device` の既定は `auto` で、GPU があれば自動で使う。
+
+### Google Colab で動かす
+
+ランタイムのタイプを GPU にしてから、ターミナルで実行する。
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh && source $HOME/.local/bin/env   # uv が無い場合
+git clone https://github.com/satohk/suzume-ai2.git && cd suzume-ai2
+uv sync --extra cuda
+uv run suzume-ai extract --input /content/drive/MyDrive/suzume2026 --output /content/drive/MyDrive/suzume-ai/extract --resume
+```
+
+Drive は事前にノートブックのセルで `from google.colab import drive; drive.mount('/content/drive')` を実行してマウントしておく。
+`--resume` を付けると、出力先の `.extract_done.txt` に記録された処理済みの動画を飛ばすので、切断後も同じコマンドで続きから再開できる。
+
 初回実行時に YOLO (`models/yolo11m.pt`) と MobileSAM (`models/mobile_sam.pt`) の重みが自動でダウンロードされる。
 
 ## extract: すずめの抽出
@@ -45,7 +63,8 @@ uv run suzume-ai extract --input input --output output/extract --recursive
 | `--padding` | 0.1 | 切り出し枠を広げる割合 |
 | `--min-size` | 32 | これより小さい (px) 検出は保存しない |
 | `--background` | `0,255,0` | 背景の塗りつぶし色 (R,G,B) |
-| `--device` | `cpu` | 推論デバイス |
+| `--device` | `auto` | 推論デバイス (`auto` / `cpu` / `cuda:0`) |
+| `--resume` | off | 処理済みの動画をスキップ |
 
 ### 処理時間の目安 (Ryzen 5 3500U, GPU なし, 4K/10fps/600 フレームの動画)
 
