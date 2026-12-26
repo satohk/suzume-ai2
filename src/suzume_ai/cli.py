@@ -44,7 +44,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="推論デバイス。auto は GPU があれば使う (例: auto, cpu, cuda:0。既定: auto)")
     p.add_argument("--fp32", action="store_true", help="GPU でも FP16 を使わず FP32 で推論する")
     p.add_argument("--resume", action="store_true",
-                   help=f"出力先の {DONE_FILE} に記録された処理済み動画をスキップする")
+                   help=f"中断した続きから再開する。{DONE_FILE} に記録された処理済み動画は飛ばし、"
+                        "途中の動画は続きのフレームから処理する")
     return parser
 
 
