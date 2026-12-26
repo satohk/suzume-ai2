@@ -8,8 +8,12 @@ GPU (CUDA) での実行を想定している。CPU でも動くが 1 フレー�
 
 from __future__ import annotations
 
+import glob
+import json
 import logging
-from dataclasses import dataclass
+import os
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -20,6 +24,11 @@ logger = logging.getLogger(__name__)
 
 VIDEO_EXTENSIONS = {".avi", ".mp4", ".mov", ".mkv"}
 DONE_FILE = ".extract_done.txt"
+
+# 途中再開時に推論し直すフレーム数。トラッカーの内部状態は保存せず、直近フレームの検出枠と
+# 照合して個体 ID を引き継ぐ。1 フレームだけだと検出漏れに弱いので数フレーム使う
+REPLAY_FRAMES = 5
+REPLAY_IOU = 0.5
 
 SAM3_REPO = "facebook/sam3"
 SAM3_FILENAME = "sam3.pt"
@@ -79,6 +88,85 @@ def segment_crop(frame: np.ndarray, mask: np.ndarray, xyxy, padding: float, bg_b
     return crop
 
 
+def _iou(a, b) -> float:
+    iw = min(a[2], b[2]) - max(a[0], b[0])
+    ih = min(a[3], b[3]) - max(a[1], b[1])
+    if iw <= 0 or ih <= 0:
+        return 0.0
+    inter = iw * ih
+    return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
+
+
+@dataclass
+class Progress:
+    """1 本の動画の途中経過。1 フレーム処理するごとに保存する。"""
+
+    settings: dict
+    saved: int = 0
+    track_ids: set[int] = field(default_factory=set)
+    # 直近 REPLAY_FRAMES 回分の (フレーム番号, {個体 ID: 検出枠 xyxy})
+    recent: deque = field(default_factory=lambda: deque(maxlen=REPLAY_FRAMES))
+
+    def save(self, path: Path) -> None:
+        data = {
+            "settings": self.settings,
+            "saved": self.saved,
+            "track_ids": sorted(self.track_ids),
+            "recent": [[f, [[i, box] for i, box in boxes.items()]] for f, boxes in self.recent],
+        }
+        # 書き込み中に中断されても壊れないように、別名で書いてから置き換える
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, path)
+
+    @classmethod
+    def load(cls, path: Path, settings: dict) -> Progress | None:
+        """途中経過を読む。無い・壊れている・設定が違う場合は None (最初から処理する)。"""
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text())
+            progress = cls(settings=data["settings"], saved=data["saved"], track_ids=set(data["track_ids"]))
+            progress.recent.extend((f, dict(boxes)) for f, boxes in data["recent"])
+            progress.recent[-1]
+        except (ValueError, KeyError, TypeError, IndexError):
+            logger.warning("途中経過が壊れているため最初から処理します: %s", path)
+            return None
+        if progress.settings != settings:
+            logger.warning("前回と設定が異なるため最初から処理します: %s", path)
+            return None
+        return progress
+
+
+class IdMapper:
+    """途中再開後のトラッカーが振り直した ID を、中断前の個体 ID に対応付ける。"""
+
+    def __init__(self, used_ids: set[int]):
+        self.map: dict[int, int] = {}
+        self.next_id = max(used_ids, default=0) + 1
+
+    def match(self, boxes: dict[int, list[float]], known: dict[int, list[float]]) -> None:
+        """同じフレームの中断前の検出枠 known と、重なりの大きい順に対応付ける。"""
+        pairs = sorted(
+            ((_iou(box, kbox), raw, kid) for raw, box in boxes.items() for kid, kbox in known.items()),
+            reverse=True,
+        )
+        for iou, raw, kid in pairs:
+            if iou >= REPLAY_IOU and raw not in self.map and kid not in self.map.values():
+                self.map[raw] = kid
+
+    def get(self, raw: int) -> int:
+        """対応する個体 ID。中断前の個体と対応しなければ未使用の ID を割り当てる。"""
+        if raw not in self.map:
+            self.map[raw] = self.next_id
+            self.next_id += 1
+        return self.map[raw]
+
+
+def progress_path(video: Path, out_dir: Path) -> Path:
+    return out_dir / f".{video.name}.progress.json"
+
+
 def ensure_sam3_weights(model: str) -> Path:
     """SAM3 の重みが無ければ HuggingFace からダウンロードする (要アクセス承認 + トークン)。"""
     path = Path(model)
@@ -106,6 +194,18 @@ def ensure_sam3_weights(model: str) -> Path:
 def _load_predictor(cfg: ExtractConfig):
     from ultralytics.models.sam import SAM3VideoSemanticPredictor
 
+    class Predictor(SAM3VideoSemanticPredictor):
+        """動画の途中 (skip_frames フレーム目) から推論を始められるようにした予測器。"""
+
+        skip_frames = 0
+
+        def setup_source(self, source):
+            super().setup_source(source)
+            # シークはコーデックによって位置がずれるので、先頭から読み飛ばす
+            for _ in range(self.skip_frames):
+                if not self.dataset.cap.grab():
+                    break
+
     model_path = ensure_sam3_weights(cfg.model)
     overrides = dict(
         model=str(model_path),
@@ -120,7 +220,7 @@ def _load_predictor(cfg: ExtractConfig):
         save=False,
         verbose=False,
     )
-    return SAM3VideoSemanticPredictor(overrides=overrides)
+    return Predictor(overrides=overrides)
 
 
 def extract_video(predictor, video: Path, out_dir: Path, cfg: ExtractConfig) -> tuple[int, int]:
@@ -135,40 +235,68 @@ def extract_video(predictor, video: Path, out_dir: Path, cfg: ExtractConfig) -> 
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = video.stem
     bg_bgr = cfg.background[::-1]
-    track_ids: set[int] = set()
-    saved = 0
     total = -(-n_frames // cfg.frame_step) if n_frames else None
+
+    prog_path = progress_path(video, out_dir)
+    settings = {
+        k: getattr(cfg, k)
+        for k in ("prompt", "conf", "imgsz", "frame_step", "save_every", "padding", "min_size")
+    } | {"background": list(cfg.background)}
+    progress = Progress.load(prog_path, settings) if cfg.resume else None
+    mapper = None
+    replay: dict[int, dict[int, list[float]]] = {}
+    start = 0
+    last_done = -1
+    if progress:
+        mapper = IdMapper(progress.track_ids)
+        replay = dict(progress.recent)
+        start = progress.recent[0][0]
+        last_done = progress.recent[-1][0]
+        logger.info("%s: フレーム %d まで処理済み。続きから再開します", video.name, last_done)
+        # 中断時に書きかけだったフレームの画像は、ID が変わって重複しうるので消して作り直す
+        for p in out_dir.glob(f"{glob.escape(stem)}_{last_done + cfg.frame_step:05d}_*.jpg"):
+            p.unlink()
+    else:
+        progress = Progress(settings)
+    predictor.skip_frames = start
 
     # 動画を渡すたびに推論状態 (トラッカー) は初期化されるので、個体 ID は動画ごとに振り直される
     results = predictor(source=str(video), text=[cfg.prompt], stream=True)
-    for res in tqdm(results, total=total, desc=video.name, unit="f", leave=False):
-        # ローダーは 0, step, 2*step, ... 番目のフレームを読む
-        frame_idx = (predictor.dataset.frame - 1) * cfg.frame_step
+    for res in tqdm(results, total=total, initial=start // cfg.frame_step, desc=video.name, unit="f", leave=False):
+        # ローダーは start, start+step, start+2*step, ... 番目のフレームを読む
+        frame_idx = start + (predictor.dataset.frame - 1) * cfg.frame_step
         boxes, masks = res.boxes, res.masks
-        if boxes is None or boxes.id is None or masks is None or len(boxes) == 0:
+        detected: dict[int, list[float]] = {}  # 個体 ID -> 検出枠
+        if boxes is not None and boxes.id is not None and masks is not None:
+            detected = {int(i): box for i, box in zip(boxes.id.tolist(), boxes.xyxy.tolist())}
+        if frame_idx <= last_done:  # 処理済みフレームは ID の対応付けだけに使う
+            mapper.match(detected, replay.get(frame_idx, {}))
             continue
-        ids = [int(i) for i in boxes.id.tolist()]
-        track_ids.update(ids)
-        if frame_idx % cfg.save_every != 0:
-            continue
+        if mapper:
+            detected = {mapper.get(i): box for i, box in detected.items()}
 
-        frame = res.orig_img
-        mask_arr = masks.data.cpu().numpy().astype(bool)
-        if mask_arr.shape[1:] != frame.shape[:2]:
-            mask_arr = np.stack([
-                cv2.resize(m.astype(np.uint8), (frame.shape[1], frame.shape[0]),
-                           interpolation=cv2.INTER_NEAREST).astype(bool)
-                for m in mask_arr
-            ])
-        for xyxy, tid, mask in zip(boxes.xyxy.tolist(), ids, mask_arr):
-            if min(xyxy[2] - xyxy[0], xyxy[3] - xyxy[1]) < cfg.min_size or not mask.any():
-                continue
-            crop = segment_crop(frame, mask, xyxy, cfg.padding, bg_bgr)
-            name = f"{stem}_{frame_idx:05d}_{tid:03d}.jpg"
-            cv2.imwrite(str(out_dir / name), crop, [cv2.IMWRITE_JPEG_QUALITY, cfg.jpeg_quality])
-            saved += 1
+        if detected and frame_idx % cfg.save_every == 0:
+            frame = res.orig_img
+            mask_arr = masks.data.cpu().numpy().astype(bool)
+            if mask_arr.shape[1:] != frame.shape[:2]:
+                mask_arr = np.stack([
+                    cv2.resize(m.astype(np.uint8), (frame.shape[1], frame.shape[0]),
+                               interpolation=cv2.INTER_NEAREST).astype(bool)
+                    for m in mask_arr
+                ])
+            for xyxy, tid, mask in zip(detected.values(), detected, mask_arr):
+                if min(xyxy[2] - xyxy[0], xyxy[3] - xyxy[1]) < cfg.min_size or not mask.any():
+                    continue
+                crop = segment_crop(frame, mask, xyxy, cfg.padding, bg_bgr)
+                name = f"{stem}_{frame_idx:05d}_{tid:03d}.jpg"
+                cv2.imwrite(str(out_dir / name), crop, [cv2.IMWRITE_JPEG_QUALITY, cfg.jpeg_quality])
+                progress.saved += 1
 
-    return saved, len(track_ids)
+        progress.track_ids.update(detected)
+        progress.recent.append((frame_idx, detected))
+        progress.save(prog_path)
+
+    return progress.saved, len(progress.track_ids)
 
 
 def run_extract(input_path: Path, output: Path, recursive: bool, cfg: ExtractConfig) -> None:
@@ -183,7 +311,8 @@ def run_extract(input_path: Path, output: Path, recursive: bool, cfg: ExtractCon
 
     base = input_path if input_path.is_dir() else input_path.parent
     output.mkdir(parents=True, exist_ok=True)
-    # 処理済み動画の一覧。Colab の切断などで中断しても --resume で続きから再開できる
+    # 処理済み動画の一覧。処理途中の動画は progress_path() に途中経過があり、
+    # Colab の切断などで中断しても --resume で続きのフレームから再開できる
     done_path = output / DONE_FILE
     done = set(done_path.read_text().splitlines()) if done_path.exists() else set()
 
@@ -191,14 +320,19 @@ def run_extract(input_path: Path, output: Path, recursive: bool, cfg: ExtractCon
 
     for i, video in enumerate(videos, 1):
         rel = video.relative_to(base).as_posix()
-        if cfg.resume and rel in done:
-            logger.info("[%d/%d] %s: 処理済みのためスキップ", i, len(videos), video.name)
-            continue
         # 再帰探索時のファイル名衝突を避けるため、入力のサブディレクトリ構成を出力側に再現する
         out_dir = output / video.parent.relative_to(base)
+        prog_path = progress_path(video, out_dir)
+        # 途中経過が残っていれば、以前に処理済みでも (再処理が中断されたので) 続きを処理する
+        if cfg.resume and rel in done and not prog_path.exists():
+            logger.info("[%d/%d] %s: 処理済みのためスキップ", i, len(videos), video.name)
+            continue
         saved, n_ids = extract_video(predictor, video, out_dir, cfg)
-        with done_path.open("a") as f:
-            f.write(rel + "\n")
+        if rel not in done:
+            with done_path.open("a") as f:
+                f.write(rel + "\n")
+            done.add(rel)
+        prog_path.unlink(missing_ok=True)
         if n_ids:
             logger.info("[%d/%d] %s: 個体 %d, 画像 %d 枚", i, len(videos), video.name, n_ids, saved)
         else:

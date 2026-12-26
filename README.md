@@ -26,7 +26,7 @@ uv run suzume-ai extract --input /content/drive/MyDrive/suzume2026 --output /con
 ```
 
 Drive は事前にノートブックのセルで `from google.colab import drive; drive.mount('/content/drive')` を実行してマウントしておく。
-`--resume` を付けると、出力先の `.extract_done.txt` に記録された処理済みの動画を飛ばすので、切断後も同じコマンドで続きから再開できる。
+`--resume` を付けると、切断後も同じコマンドで続きのフレームから再開できる ([詳細](#中断と再開))。
 
 ### SAM3 の重みファイル
 
@@ -52,7 +52,7 @@ uv run suzume-ai extract --input input --output output/extract --recursive
 出力ファイル名: `<入力動画名>_<frame番号>_<個体ID>.jpg` (例: `DSCF0004_00123_002.jpg`)
 
 - frame 番号は動画先頭からの 0 始まりの番号 (5 桁ゼロ埋め)
-- 個体 ID は動画ごとに 1 から振り直す (動画をまたいだ同一個体の対応付けはしない)
+- 個体 ID は動画ごとに 0 から振り直す (動画をまたいだ同一個体の対応付けはしない)
 - `--recursive` 指定時は、入力のサブディレクトリ構成を出力側にも再現する
 - すずめが写っていない動画からは何も出力されない
 
@@ -72,7 +72,15 @@ uv run suzume-ai extract --input input --output output/extract --recursive
 | `--background` | `0,255,0` | 背景の塗りつぶし色 (R,G,B) |
 | `--device` | `auto` | 推論デバイス (`auto` / `cpu` / `cuda:0`) |
 | `--fp32` | off | GPU でも FP16 を使わず FP32 で推論 (FP16 で不具合が出たとき用) |
-| `--resume` | off | 処理済みの動画をスキップ |
+| `--resume` | off | 中断した続きのフレームから再開 (処理済みの動画はスキップ) |
+
+### 中断と再開
+
+`--resume` を付けると、処理済みの動画 (出力先の `.extract_done.txt` に記録) を飛ばし、途中だった動画は続きのフレームから処理する。
+
+- 途中経過は `--resume` の有無にかかわらず、1 フレームごとに出力先の `.<動画ファイル名>.progress.json` に保存され、その動画が終わると削除される
+- 再開時は直前の最大 5 フレームを推論し直し、検出枠の重なりで中断前の個体 ID を引き継ぐ。その間に写っていなかった個体などは対応付けられず、新しい ID になる
+- `--prompt` や `--frame-step` など出力に影響する設定を変えた場合は、途中の動画を最初から処理し直す
 
 ### 処理時間の目安
 
